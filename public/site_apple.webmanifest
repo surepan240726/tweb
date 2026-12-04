@@ -1,7 +1,7 @@
 {
-    "name": "Telegram Web",
-    "short_name": "Telegram Web",
-    "id": "/k/",
+    "name": "TG Custom",
+    "short_name": "TG Custom",
+    "id": "/",
     "start_url": "./",
     "scope": "./",
     "scope_extensions": [
@@ -14,7 +14,7 @@
             "origin": "https://telegram.me"
         }
     ],
-    "description": "Telegram is a cloud-based mobile and desktop messaging app with a focus on security and speed.",
+    "description": "An independent web client for Telegram with Gemini translation.",
     "icons": [
         {
             "src": "assets/img/icon_square_192.png?v=jw3mK7G9Ry",

@@ -1,15 +1,9 @@
 import {afterEach, beforeEach, describe, expect, test, vi} from 'vitest';
 import AppTranslationsManager from '@appManagers/appTranslationsManager';
 import {AppMessagesManager} from '@appManagers/appMessagesManager';
-import {InputPeer, Message, RichMessage} from '@layer';
+import {Message, RichMessage} from '@layer';
 
 const peerId = 10 as PeerId;
-const inputPeer: InputPeer.inputPeerUser = {
-  _: 'inputPeerUser',
-  user_id: 10,
-  access_hash: '1'
-};
-
 const translated = (text: string): RichMessage.richMessage => ({
   _: 'richMessage',
   pFlags: {},
@@ -23,29 +17,29 @@ const translated = (text: string): RichMessage.richMessage => ({
 
 function makeManager(results: RichMessage[]) {
   const manager = new AppTranslationsManager();
-  const invokeApi = vi.fn().mockResolvedValue({
-    _: 'messages.translatedRichMessage',
-    result: results
-  });
+  const requestRichMessageTranslations = vi.fn().mockResolvedValue(results);
   const saveDoc = vi.fn((document) => document);
   const savePhoto = vi.fn((photo) => photo);
   const appMessagesManager = new AppMessagesManager();
   Object.assign(appMessagesManager as any, {
     appDocsManager: {saveDoc},
     appPhotosManager: {savePhoto},
+    getMessageByPeerOrFromLogs: (_peerId: PeerId, mid: number) => ({
+      _: 'message',
+      rich_message: translated(`Source ${mid}`)
+    }),
     referencesStorage: {deleteContext: vi.fn()},
     thumbsStorage: {deleteCacheContext: vi.fn()}
   });
 
   Object.assign(manager as any, {
-    apiManager: {invokeApi},
-    appPeersManager: {getInputPeerById: vi.fn(() => inputPeer)},
+    requestRichMessageTranslations,
     appMessagesManager,
     appDocsManager: {saveDoc},
     appPhotosManager: {savePhoto}
   });
 
-  return {invokeApi, manager, saveDoc, savePhoto};
+  return {requestRichMessageTranslations, manager, saveDoc, savePhoto};
 }
 
 describe('rich message translation manager', () => {
@@ -57,23 +51,24 @@ describe('rich message translation manager', () => {
     vi.useRealTimers();
   });
 
-  test('batches messages by peer and language and caches structured results', async() => {
-    const first = translated('Erste');
-    const second = translated('Zweite');
-    const {invokeApi, manager} = makeManager([first, second]);
+  test('batches message text for Gemini and caches paragraph translations', async() => {
+    const manager = new AppTranslationsManager();
+    const {manager: fixture} = makeManager([]);
+    const requestGeminiTranslations = vi.fn().mockResolvedValue(['Erste', 'Zweite']);
+    Object.assign(manager, {
+      appMessagesManager: (fixture as any).appMessagesManager,
+      requestGeminiTranslations
+    });
 
     const firstPromise = manager.translateRichMessage({peerId, mid: 41, lang: 'de'});
     const secondPromise = manager.translateRichMessage({peerId, mid: 42, lang: 'de'});
     await vi.runAllTimersAsync();
 
-    await expect(firstPromise).resolves.toBe(first);
-    await expect(secondPromise).resolves.toBe(second);
-    expect(invokeApi).toHaveBeenCalledOnce();
-    expect(invokeApi).toHaveBeenCalledWith('messages.translateRichMessage', {
-      peer: inputPeer,
-      id: [41, 42],
-      to_lang: 'de'
-    });
+    const first = await firstPromise;
+    expect(first.blocks).toEqual([{_: 'pageBlockParagraph', text: {_: 'textPlain', text: 'Erste'}}]);
+    expect((await secondPromise).blocks).toEqual([{_: 'pageBlockParagraph', text: {_: 'textPlain', text: 'Zweite'}}]);
+    expect(requestGeminiTranslations).toHaveBeenCalledOnce();
+    expect(requestGeminiTranslations).toHaveBeenCalledWith('de', ['Source 41', 'Source 42']);
     expect(manager.translateRichMessage({peerId, mid: 41, lang: 'de', onlyCache: true})).toBe(first);
   });
 
@@ -95,7 +90,7 @@ describe('rich message translation manager', () => {
   test('drops cached rich translations when a message is reset', async() => {
     const first = translated('Alt');
     const second = translated('Neu');
-    const {invokeApi, manager} = makeManager([first]);
+    const {requestRichMessageTranslations, manager} = makeManager([first]);
 
     const initial = manager.translateRichMessage({peerId, mid: 42, lang: 'de'});
     await vi.runAllTimersAsync();
@@ -103,20 +98,17 @@ describe('rich message translation manager', () => {
     manager.resetMessageTranslations(peerId, 42);
     expect(manager.translateRichMessage({peerId, mid: 42, lang: 'de', onlyCache: true})).toBeUndefined();
 
-    invokeApi.mockResolvedValueOnce({_: 'messages.translatedRichMessage', result: [second]});
+    requestRichMessageTranslations.mockResolvedValueOnce([second]);
     const refreshed = manager.translateRichMessage({peerId, mid: 42, lang: 'de'});
     await vi.runAllTimersAsync();
     await expect(refreshed).resolves.toBe(second);
-    expect(invokeApi).toHaveBeenCalledTimes(2);
+    expect(requestRichMessageTranslations).toHaveBeenCalledTimes(2);
   });
 
   test('does not publish an in-flight rich translation after the source message was edited', async() => {
-    let resolveRequest!: (value: {
-      _: 'messages.translatedRichMessage',
-      result: RichMessage[]
-    }) => void;
-    const {invokeApi, manager} = makeManager([]);
-    invokeApi.mockReturnValueOnce(new Promise((resolve) => {
+    let resolveRequest!: (value: RichMessage[]) => void;
+    const {requestRichMessageTranslations, manager} = makeManager([]);
+    requestRichMessageTranslations.mockReturnValueOnce(new Promise((resolve) => {
       resolveRequest = resolve;
     }));
 
@@ -125,7 +117,7 @@ describe('rich message translation manager', () => {
     manager.resetMessageTranslations(peerId, 42);
 
     await expect(pending).rejects.toMatchObject({type: 'MESSAGE_ID_INVALID'});
-    resolveRequest({_: 'messages.translatedRichMessage', result: [translated('Stale')]});
+    resolveRequest([translated('Stale')]);
     await Promise.resolve();
     await Promise.resolve();
 

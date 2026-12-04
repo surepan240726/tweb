@@ -85,6 +85,7 @@ export default class MTProtoMessagePort<Master extends boolean = true> extends S
 } & MTProtoBroadcastEvent, {
   convertWebp: (payload: {fileName: string, bytes: Uint8Array}) => Promise<Uint8Array>,
   convertOpus: (payload: {fileName: string, bytes: Uint8Array}) => Promise<Uint8Array>,
+  translateWithGemini: (payload: {lang: string, texts: string[]}) => Promise<Array<string | null>>,
   localStorageProxy: (payload: LocalStorageProxyTask['payload']) => Promise<any>,
   // Tab-scoped hand-off of the passcode key across an account-switch reload; see
   // @lib/passcode/keyHandoff for why it must not go through localStorage.

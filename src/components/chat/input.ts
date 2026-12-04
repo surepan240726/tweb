@@ -211,6 +211,7 @@ import {getChatInputEditor} from './inputEditor/registry';
 import canSafelyEditRichMessage from './inputEditor/richMessageEditability';
 import {getAttachRichMediaTarget, RichMediaItemInsertAction} from '@components/chat/inputEditor/mediaPaste';
 import {entitiesFittingPlainMessage} from '@components/chat/inputEditor/model';
+import {getComposerTranslationSource, translateComposerText} from '@lib/geminiTranslation';
 import {flattenRichMessageContent, getInputReplyQuote, richMessageToPlainMessage} from '@lib/richMessage';
 import {getReplyQuote} from '@lib/richQuote';
 import {canShowAttachMenuAction} from '@components/chat/inputEditor/attachMenuPolicy';
@@ -5435,6 +5436,7 @@ export default class ChatInput {
     ephemeral,
     text,
     collapseInputField,
+    canSend,
     onSending
   }: {
     sendingParams: MessageSendingParams,
@@ -5443,6 +5445,7 @@ export default class ChatInput {
     collapseInputField?: () => void,
     /** once the checks are through, right before anything goes: its text as `textMessages` messages */
     onSending?: (textMessages: number) => void,
+    canSend?: () => boolean,
     chatType?: ChatType,
     forwarding?: ChatInput['forwarding'],
     /** media of its own, one message sent after the text: a story shared with a comment */
@@ -5568,6 +5571,7 @@ export default class ChatInput {
       }));
     }
     await Promise.all(lookups);
+    if(canSend && !canSend()) return false;
 
     const sendsText = !!(richMessage || trimmedValue || sendingParams.suggestedPost?.hasMedia);
     if(sendsText || messageCount) {
@@ -5906,10 +5910,27 @@ export default class ChatInput {
       return;
     }
 
-    const aiSendStyle = !flags.sendWithoutAiStyle && !ephemeralCommandReceiverId && !this.isEphemeralComposerMode() &&
-      !this.isInputEmpty() && this.getAiSendStyle();
-    if(aiSendStyle && !(await this.applyAiSendStyle(aiSendStyle, isCurrent, flags))) {
-      return;
+    const {value: source} = getRichValueWithCaret(this.messageInputField.input, true, false);
+    const translationSource = getComposerTranslationSource(source);
+    let translatedText: string;
+    if(translationSource !== undefined) {
+      const {richMessage} = deriveEditorDraftContent(this.messageInputEditor);
+      if(richMessage) {
+        toast('Use plain text for Gemini translation. Your draft was kept.');
+        return;
+      }
+
+      try {
+        translatedText = await translateComposerText(translationSource);
+      } catch(error) {
+        if(isCurrent()) toast(error instanceof Error ? error.message : 'Gemini translation failed');
+        return;
+      }
+      if(!isCurrent()) return;
+    } else {
+      const aiSendStyle = !flags.sendWithoutAiStyle && !ephemeralCommandReceiverId && !this.isEphemeralComposerMode() &&
+        !this.isInputEmpty() && this.getAiSendStyle();
+      if(aiSendStyle && !(await this.applyAiSendStyle(aiSendStyle, isCurrent, flags))) return;
     }
 
     const sendingParams: MessageSendingParams = {
@@ -5930,7 +5951,9 @@ export default class ChatInput {
     const {totalEntities} = this.getValueAndEntities(this.messageInput);
     let left = false;
     const result = await ChatInput.sendMessageWithForward({
-      inputField: this.messageInputField,
+      inputField: translatedText === undefined ? this.messageInputField : undefined,
+      text: translatedText === undefined ? undefined : {text: translatedText},
+      canSend: translatedText === undefined ? undefined : isCurrent,
       collapseInputField: () => this.setMessageInputExpanded(false, true),
       sendingParams,
       chatType: chat.type,
@@ -5945,9 +5968,9 @@ export default class ChatInput {
       } : undefined,
       sendTextParams: {
         noWebPage: this.noWebPage,
-        webPage: this.getWebPagePromise ? undefined : this.willSendWebPage,
-        webPageOptions: this.webPageOptions,
-        invertMedia: this.willSendWebPage ? this.invertMedia : undefined,
+        webPage: translatedText !== undefined || this.getWebPagePromise ? undefined : this.willSendWebPage,
+        webPageOptions: translatedText === undefined ? this.webPageOptions : undefined,
+        invertMedia: translatedText === undefined && this.willSendWebPage ? this.invertMedia : undefined,
         clearDraft
       },
       slowModeParams: this.getDefaultParamsForSlowModeTooltip(),
@@ -5961,7 +5984,7 @@ export default class ChatInput {
         }
 
         // its text flies into its message, when it goes alone as one
-        if(textMessages === 1 && !forwarding && !flags.scheduleDate && !ephemeral && !sendingParams.suggestedPost) {
+        if(translatedText === undefined && textMessages === 1 && !forwarding && !flags.scheduleDate && !ephemeral && !sendingParams.suggestedPost) {
           chat.bubbles?.sendFlights?.captureText({
             field: this.rowsWrapper,
             input: this.messageInput,

@@ -67,12 +67,13 @@ if(isDEV) {
   }
 }
 
+const siteUrl = process.env.VITE_SITE_URL || process.env.CF_PAGES_URL;
 const handlebarsPlugin = handlebars({
   context: {
-    title: 'Telegram Web',
-    description: 'Telegram is a cloud-based mobile and desktop messaging app with a focus on security and speed.',
-    url: 'https://web.telegram.org/k/',
-    origin: 'https://web.telegram.org/'
+    title: 'TG Custom',
+    description: 'An independent web client for Telegram with Gemini translation.',
+    url: siteUrl,
+    origin: siteUrl
   }
 });
 

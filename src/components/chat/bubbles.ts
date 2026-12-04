@@ -10718,6 +10718,7 @@ export default class ChatBubbles {
       middleware,
       observeElement: bubble,
       observer: this.observer,
+      displayBelowOriginal: true,
       onTranslation: commitTranslation,
       richTextOptions: getRichTextOptions(),
       summarizing,

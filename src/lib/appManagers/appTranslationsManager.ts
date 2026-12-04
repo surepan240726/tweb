@@ -3,12 +3,12 @@ import makeError from '@helpers/makeError';
 import pause from '@helpers/schedulers/pause';
 import {
   MessageEntity,
-  MessagesTranslatedRichMessage,
-  MessagesTranslatedText,
-  MessagesTranslateText,
   RichMessage,
   TextWithEntities
 } from '@layer';
+import appTabsManager from '@appManagers/appTabsManager';
+import MTProtoMessagePort from '@lib/mainWorker/mainMessagePort';
+import {flattenRichMessageContent} from '@lib/richMessage';
 import {AppManager} from '@appManagers/manager';
 import getServerMessageId from '@appManagers/utils/messageId/getServerMessageId';
 import type {ReferenceContext} from '@lib/storages/references';
@@ -203,14 +203,9 @@ export default class AppTranslationsManager extends AppManager {
     };
   }
 
-  private processTextWithEntities = (textWithEntities: TextWithEntities) => {
-    this.appMessagesManager.wrapMessageEntities(textWithEntities);
-    return textWithEntities;
-  };
-
   private batchValues<T, V>(
     map: Map<T, MaybeDeferredPromise<V>>,
-    request: (keys: T[]) => Promise<V[]>,
+    request: (keys: T[]) => Promise<Array<V | undefined>>,
     processValue?: (value: V, key: T) => V,
     noCaching?: boolean
   ) {
@@ -229,7 +224,7 @@ export default class AppTranslationsManager extends AppManager {
       const doingMap = new Map(doingEntries);
       const doingKeys = doingEntries.map(([key]) => key);
 
-      let values: V[];
+      let values: Array<V | undefined>;
       try {
         values = await request(doingKeys);
       } catch(error) {
@@ -278,19 +273,23 @@ export default class AppTranslationsManager extends AppManager {
     });
   }
 
-  private batchTranslation<T>(
-    lang: string,
-    map: Map<any, MaybeDeferredPromise<TextWithEntities>>,
-    getParams: (keys: T[]) => Partial<MessagesTranslateText>,
-    noCaching?: boolean
-  ) {
-    return this.batchValues(map, async(keys) => {
-      const result: MessagesTranslatedText = await this.apiManager.invokeApi('messages.translateText', {
-        ...getParams(keys),
-        to_lang: lang
-      });
-      return result.result;
-    }, this.processTextWithEntities, noCaching);
+  private requestGeminiTranslations(lang: string, texts: string[]): Promise<Array<string | null>> {
+    if(!texts.some((text) => text.trim())) return Promise.resolve(texts.map((): null => null));
+
+    const tabs = appTabsManager.getTabs().filter(({state}) => state.accountNumber === this.getAccountNumber());
+    const tab = tabs.find(({state}) => !state.idleStartTime) ?? tabs[0];
+    if(!tab) throw makeError('UNKNOWN');
+
+    return MTProtoMessagePort.getNonMasterInstance().invoke(
+      'translateWithGemini', {lang, texts}, false, tab.source, undefined, 180_000
+    );
+  }
+
+  private async requestTextTranslations(lang: string, texts: string[]): Promise<Array<TextWithEntities | undefined>> {
+    const translations = await this.requestGeminiTranslations(lang, texts);
+    return translations.map((text): TextWithEntities | undefined => {
+      return text === null ? undefined : {_: 'textWithEntities', text, entities: []};
+    });
   }
 
   private releaseMessageBatch<T>(batch: {
@@ -313,10 +312,10 @@ export default class AppTranslationsManager extends AppManager {
     }
 
     const map = batch.messages.get(peerId);
-    const promise = this.batchTranslation<number>(lang, map, (mids) => ({
-      peer: this.appPeersManager.getInputPeerById(peerId),
-      id: mids.map((mid) => getServerMessageId(mid))
-    }));
+    const promise = this.batchValues(map, (mids) => this.requestTextTranslations(lang, mids.map((mid) => {
+      const message = this.appMessagesManager.getMessageByPeerOrFromLogs(peerId, mid);
+      return message?._ === 'message' ? message.message : '';
+    })));
     promise && batch.messagesPromises.set(peerId, promise);
     const release = () => {
       this.releaseMessageBatch(batch, peerId, promise);
@@ -332,9 +331,9 @@ export default class AppTranslationsManager extends AppManager {
     }
 
     const map = batch.text;
-    const promise = this.batchTranslation<string>(lang, map, (keys) => ({
-      text: keys.map((key) => ({entities: [], ...JSON.parse(key)}))
-    }), true);
+    const promise = this.batchValues(map, (keys) => this.requestTextTranslations(
+      lang, keys.map((key) => (JSON.parse(key) as TextWithEntities).text)
+    ), undefined, true);
     promise && (batch.textPromise = promise);
     const release = () => {
       if(batch.textPromise === promise) {
@@ -345,6 +344,27 @@ export default class AppTranslationsManager extends AppManager {
     promise?.then(release, release);
   }
 
+  private async requestRichMessageTranslations(lang: string, peerId: PeerId, mids: number[]): Promise<Array<RichMessage | undefined>> {
+    const texts = await Promise.all(mids.map(async(mid) => {
+      const message = this.appMessagesManager.getMessageByPeerOrFromLogs(peerId, mid);
+      if(message?._ !== 'message' || !message.rich_message) return '';
+
+      const richMessage = message.rich_message.pFlags?.part ?
+        await this.appMessagesManager.getRichMessage(peerId, mid).catch((): undefined => undefined) :
+        message.rich_message;
+      return flattenRichMessageContent(richMessage).text;
+    }));
+
+    const translations = await this.requestGeminiTranslations(lang, texts);
+    return translations.map((text): RichMessage | undefined => text === null ? undefined : {
+      _: 'richMessage',
+      pFlags: {},
+      blocks: [{_: 'pageBlockParagraph', text: {_: 'textPlain', text}}],
+      photos: [],
+      documents: []
+    });
+  }
+
   private batchRichMessageTranslation(lang: string, peerId: PeerId) {
     const batch = this.translateRichMessageBatch[lang];
     if(!batch || batch.messagesPromises.get(peerId)) {
@@ -352,14 +372,9 @@ export default class AppTranslationsManager extends AppManager {
     }
 
     const map = batch.messages.get(peerId);
-    const promise = this.batchValues(map, async(mids) => {
-      const result: MessagesTranslatedRichMessage = await this.apiManager.invokeApi('messages.translateRichMessage', {
-        peer: this.appPeersManager.getInputPeerById(peerId),
-        id: mids.map((mid) => getServerMessageId(mid)),
-        to_lang: lang
-      });
-      return result.result;
-    }, (richMessage, mid) => this.appMessagesManager.processRichMessage(
+    const promise = this.batchValues(map, (mids) => this.requestRichMessageTranslations(
+      lang, peerId, mids
+    ), (richMessage, mid) => this.appMessagesManager.processRichMessage(
       richMessage,
       this.getRichMessageTranslationReferenceContext(peerId, mid, lang)
     ));

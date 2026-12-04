@@ -31,6 +31,7 @@ import deferredPromise, {CancellablePromise} from '@helpers/cancellablePromise';
 import {makeWorkerURL} from '@helpers/setWorkerProxy';
 import usableWorkerURL from '@helpers/usableWorkerURL';
 import ServiceWorkerURL from '../../sw?worker&url';
+import {translateWithGemini} from '@lib/geminiTranslation';
 import MainWorkerURL from './mainWorker/index.worker.ts?worker&url';
 import setDeepProperty, {joinDeepPath, splitDeepPath} from '@helpers/object/setDeepProperty';
 import getThumbKey from '@lib/storages/utils/thumbs/getThumbKey';
@@ -495,6 +496,8 @@ class ApiManagerProxy extends MTProtoMessagePort {
         // @ts-ignore
         rootScope.dispatchEventSingle(name, ...args);
       },
+
+      translateWithGemini,
 
       localStorageProxy: (payload) => {
         return sessionStorage.localStorageProxy(payload.type, ...payload.args);

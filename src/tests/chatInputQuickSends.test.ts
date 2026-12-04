@@ -18,6 +18,8 @@ let mounted: ReturnType<typeof mountChatInputEditor>;
 afterEach(() => {
   mounted?.editor.destroy();
   mounted?.input.remove();
+  localStorage.removeItem('GEMINI_API_KEY');
+  vi.unstubAllGlobals();
   vi.restoreAllMocks();
 });
 
@@ -33,11 +35,11 @@ function setup() {
   let check: () => Promise<boolean> = async() => true;
   /** what goes after the field was let go (a forwarded message looked up) */
   let afterSending: () => Promise<void> = async() => {};
-  vi.spyOn(ChatInput, 'sendMessageWithForward').mockImplementation(async({sendingParams, forwarding, onSending}) => {
+  vi.spyOn(ChatInput, 'sendMessageWithForward').mockImplementation(async({sendingParams, forwarding, text, canSend, onSending}) => {
     const {replyToMsgId, silent, scheduleDate} = sendingParams;
-    const {value} = editor.getRichValue(false, false); // read off the field first, as the real one does
+    const value = text?.text ?? editor.getRichValue(false, false).value;
     checking.push(value);
-    if(!await check()) return false;
+    if(!await check() || (canSend && !canSend())) return false;
     const messageCount = (value ? 1 : 0) + (forwarding ? 1 : 0);
     if(messageCount) {
       onSending?.(value ? 1 : 0);
@@ -160,6 +162,35 @@ test('sends nothing a second time when Enter is pressed again while it is checke
 
   expect(sent.map(({text}) => text)).toEqual(['once']);
   expect(checking).toEqual(['once']);
+});
+
+test.each([':', '.tr '])('sends the English translation for %s and clears the draft on success', async(prefix) => {
+  const {host, sent, type, field} = setup();
+  localStorage.setItem('GEMINI_API_KEY', 'test-key');
+  const fetchMock = vi.fn(async() => Response.json({
+    candidates: [{finishReason: 'STOP', content: {parts: [{text: 'See you tonight!'}]}}]
+  }));
+  vi.stubGlobal('fetch', fetchMock);
+
+  type(prefix + '晚上见');
+  await host.sendMessage();
+
+  expect(fetchMock).toHaveBeenCalledOnce();
+  expect(sent.map(({text}) => text)).toEqual(['See you tonight!']);
+  expect(field()).toBe('');
+});
+
+test('keeps a prefixed draft and queues no message when Gemini fails', async() => {
+  const {host, checking, sent, type, field} = setup();
+  localStorage.setItem('GEMINI_API_KEY', 'test-key');
+  vi.stubGlobal('fetch', vi.fn(async() => new Response(null, {status: 429})));
+
+  type('.tr 晚上见');
+  await host.sendMessage();
+
+  expect(checking).toEqual([]);
+  expect(sent).toEqual([]);
+  expect(field()).toBe('.tr 晚上见');
 });
 
 test('sends the next message pressed once the field was let go, while the rest of the one before still goes', async() => {

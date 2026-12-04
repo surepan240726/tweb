@@ -1,8 +1,6 @@
 import {
   Message,
   MessagesMessages,
-  MessagesTranslatedRichMessage,
-  MessagesTranslatedText,
   RichMessage,
   TextWithEntities
 } from '@layer';
@@ -62,14 +60,6 @@ function translated(text: string): TextWithEntities {
   return {_: 'textWithEntities', text, entities: []};
 }
 
-function translationResult(text: string): MessagesTranslatedText {
-  return {_: 'messages.translateResult', result: [translated(text)]};
-}
-
-function richTranslationResult(value: RichMessage): MessagesTranslatedRichMessage {
-  return {_: 'messages.translatedRichMessage', result: [value]};
-}
-
 function makeRichProcessingHarness() {
   const manager = new AppMessagesManager() as any;
   const savePhoto = vi.fn((photo: any, context: unknown) => ({...photo, normalized: 'photo', context}));
@@ -91,17 +81,21 @@ function makeRichProcessingHarness() {
 function makeTranslationsHarness() {
   const manager = new AppTranslationsManager() as any;
   const invokeApi = vi.fn();
+  const requestTranslation = vi.fn();
   const richProcessing = makeRichProcessingHarness();
   Object.assign(richProcessing.manager, {
     wrapMessageEntities: vi.fn(),
     getInputEntities: (entities: unknown[]) => entities,
     getMessageByPeer: vi.fn(),
+    getMessageByPeerOrFromLogs: vi.fn(() => ({_: 'message', message: 'Source text'})),
     isMessageIdUnavailableByChannelCutoff: () => false,
     isEphemeralMessageId: () => false,
     isEphemeralMessage: () => false
   });
   Object.assign(manager, {
     apiManager: {invokeApi},
+    requestTextTranslations: requestTranslation,
+    requestRichMessageTranslations: requestTranslation,
     appPeersManager: {
       getInputPeerById: () => ({_: 'inputPeerEmpty'})
     },
@@ -111,6 +105,7 @@ function makeTranslationsHarness() {
   return {
     manager: manager as AppTranslationsManager,
     invokeApi,
+    requestTranslation,
     processingManager: richProcessing.manager,
     savePhoto: richProcessing.savePhoto,
     saveDoc: richProcessing.saveDoc,
@@ -196,7 +191,7 @@ describe('manager cache race guards', () => {
     });
 
     test('channel cutoff does not cache translation work and lowering starts fresh requests', async() => {
-      const {manager, invokeApi, processingManager} = makeTranslationsHarness();
+      const {manager, invokeApi, requestTranslation, processingManager} = makeTranslationsHarness();
       let unavailable = true;
       processingManager.isMessageIdUnavailableByChannelCutoff = () => unavailable;
 
@@ -211,16 +206,16 @@ describe('manager cache race guards', () => {
       await expect(manager.summarizeText({peerId, mid, lang: 'es'})).rejects.toMatchObject({
         type: 'MESSAGE_ID_INVALID'
       });
-      expect(invokeApi).not.toHaveBeenCalled();
+      expect(requestTranslation).not.toHaveBeenCalled();
       expect((manager as any).translateTextBatch.es).toBeUndefined();
       expect((manager as any).translateRichMessageBatch.es).toBeUndefined();
       expect((manager as any).summaries[peerId]).toBeUndefined();
 
       unavailable = false;
-      invokeApi
-      .mockResolvedValueOnce(translationResult('translated after lowering'))
-      .mockResolvedValueOnce(richTranslationResult(makeRichMessage('rich after lowering')))
-      .mockResolvedValueOnce(translated('summary after lowering'));
+      requestTranslation
+      .mockResolvedValueOnce([translated('translated after lowering')])
+      .mockResolvedValueOnce([makeRichMessage('rich after lowering')]);
+      invokeApi.mockResolvedValueOnce(translated('summary after lowering'));
 
       const textPromise = manager.translateText({peerId, mid, lang: 'es'});
       await runNextTranslationBatch();
@@ -233,39 +228,40 @@ describe('manager cache race guards', () => {
       await expect(manager.summarizeText({peerId, mid, lang: 'es'})).resolves.toEqual(
         translated('summary after lowering')
       );
-      expect(invokeApi).toHaveBeenCalledTimes(3);
+      expect(requestTranslation).toHaveBeenCalledTimes(2);
+      expect(invokeApi).toHaveBeenCalledOnce();
     });
 
     test('an obsolete successful translation cannot replace the post-edit request', async() => {
-      const {manager, invokeApi} = makeTranslationsHarness();
-      const firstResult = deferred<MessagesTranslatedText>();
-      const secondResult = deferred<MessagesTranslatedText>();
-      invokeApi.mockReturnValueOnce(firstResult.promise).mockReturnValueOnce(secondResult.promise);
+      const {manager, requestTranslation} = makeTranslationsHarness();
+      const firstResult = deferred<TextWithEntities[]>();
+      const secondResult = deferred<TextWithEntities[]>();
+      requestTranslation.mockReturnValueOnce(firstResult.promise).mockReturnValueOnce(secondResult.promise);
 
       const first = manager.translateText({peerId, mid, lang: 'es'});
       const firstOutcome = promiseOutcome(first);
       await runNextTranslationBatch();
-      expect(invokeApi).toHaveBeenCalledTimes(1);
+      expect(requestTranslation).toHaveBeenCalledTimes(1);
 
       manager.resetMessageTranslations(peerId, mid);
       const second = manager.translateText({peerId, mid, lang: 'es'});
       expect(second).not.toBe(first);
       await expect(firstOutcome).resolves.toBe('rejected');
 
-      firstResult.resolve(translationResult('obsolete'));
+      firstResult.resolve([translated('obsolete')]);
       await Promise.resolve();
       expect(manager.translateText({peerId, mid, lang: 'es', onlyCache: true})).toBe(second);
 
       await runNextTranslationBatch();
-      expect(invokeApi).toHaveBeenCalledTimes(2);
-      secondResult.resolve(translationResult('current'));
+      expect(requestTranslation).toHaveBeenCalledTimes(2);
+      secondResult.resolve([translated('current')]);
       await expect(second).resolves.toEqual(translated('current'));
       expect(manager.translateText({peerId, mid, lang: 'es', onlyCache: true})).toEqual(translated('current'));
     });
 
     test('difference-too-long clears pending translations before a late response can run side effects', async() => {
-      const {manager, invokeApi, savePhoto, deleteContext} = makeTranslationsHarness();
-      const result = deferred<MessagesTranslatedRichMessage>();
+      const {manager, requestTranslation, savePhoto, deleteContext} = makeTranslationsHarness();
+      const result = deferred<RichMessage[]>();
       const lateRichMessage = makeRichMessage('late');
       lateRichMessage.photos = [{
         _: 'photo',
@@ -281,7 +277,7 @@ describe('manager cache race guards', () => {
         file_reference: cachedReference,
         sizes: []
       } as any];
-      invokeApi.mockReturnValueOnce(result.promise);
+      requestTranslation.mockReturnValueOnce(result.promise);
       Object.assign(manager as any, {
         translateRichMessageBatch: {
           fr: {
@@ -314,7 +310,7 @@ describe('manager cache race guards', () => {
       });
       expect(manager.translateRichMessage({peerId, mid: mid + 1, lang: 'fr', onlyCache: true})).toBeUndefined();
 
-      result.resolve(richTranslationResult(lateRichMessage));
+      result.resolve([lateRichMessage]);
       await Promise.resolve();
       await Promise.resolve();
 
@@ -326,10 +322,10 @@ describe('manager cache race guards', () => {
     });
 
     test('an obsolete rejected translation cannot evict the post-edit request', async() => {
-      const {manager, invokeApi} = makeTranslationsHarness();
-      const firstResult = deferred<MessagesTranslatedText>();
-      const secondResult = deferred<MessagesTranslatedText>();
-      invokeApi.mockReturnValueOnce(firstResult.promise).mockReturnValueOnce(secondResult.promise);
+      const {manager, requestTranslation} = makeTranslationsHarness();
+      const firstResult = deferred<TextWithEntities[]>();
+      const secondResult = deferred<TextWithEntities[]>();
+      requestTranslation.mockReturnValueOnce(firstResult.promise).mockReturnValueOnce(secondResult.promise);
 
       const first = manager.translateText({peerId, mid, lang: 'fr'});
       const firstOutcome = promiseOutcome(first);
@@ -344,14 +340,14 @@ describe('manager cache race guards', () => {
       expect(manager.translateText({peerId, mid, lang: 'fr', onlyCache: true})).toBe(second);
 
       await runNextTranslationBatch();
-      secondResult.resolve(translationResult('actuel'));
+      secondResult.resolve([translated('actuel')]);
       await expect(second).resolves.toEqual(translated('actuel'));
     });
 
     test('reset before the text batch timer settles the old deferred and sends only its replacement', async() => {
-      const {manager, invokeApi} = makeTranslationsHarness();
-      const result = deferred<MessagesTranslatedText>();
-      invokeApi.mockReturnValueOnce(result.promise);
+      const {manager, requestTranslation} = makeTranslationsHarness();
+      const result = deferred<TextWithEntities[]>();
+      requestTranslation.mockReturnValueOnce(result.promise);
 
       const first = manager.translateText({peerId, mid, lang: 'it'});
       const firstOutcome = promiseOutcome(first);
@@ -361,19 +357,15 @@ describe('manager cache race guards', () => {
       expect(second).not.toBe(first);
       await expect(firstOutcome).resolves.toBe('rejected');
       await runNextTranslationBatch();
-      expect(invokeApi).toHaveBeenCalledOnce();
-      expect(invokeApi).toHaveBeenCalledWith('messages.translateText', {
-        peer: {_: 'inputPeerEmpty'},
-        id: [mid],
-        to_lang: 'it'
-      });
+      expect(requestTranslation).toHaveBeenCalledOnce();
+      expect(requestTranslation).toHaveBeenCalledWith('it', ['Source text']);
 
-      result.resolve(translationResult('corrente'));
+      result.resolve([translated('corrente')]);
       await expect(second).resolves.toEqual(translated('corrente'));
     });
 
     test('reset before an unneeded text batch timer never invokes an empty batch', async() => {
-      const {manager, invokeApi} = makeTranslationsHarness();
+      const {manager, requestTranslation} = makeTranslationsHarness();
       const first = manager.translateText({peerId, mid, lang: 'pl'});
       const firstOutcome = promiseOutcome(first);
 
@@ -381,12 +373,12 @@ describe('manager cache race guards', () => {
       await expect(firstOutcome).resolves.toBe('rejected');
       await runNextTranslationBatch();
 
-      expect(invokeApi).not.toHaveBeenCalled();
+      expect(requestTranslation).not.toHaveBeenCalled();
     });
 
-    test('rich message translation uses the rich endpoint and caches the complete structure', async() => {
-      const {manager, invokeApi} = makeTranslationsHarness();
-      const result = deferred<MessagesTranslatedRichMessage>();
+    test('rich translation caches the processed result', async() => {
+      const {manager, requestTranslation} = makeTranslationsHarness();
+      const result = deferred<RichMessage[]>();
       const translatedRichMessage: RichMessage = {
         _: 'richMessage',
         pFlags: {rtl: true},
@@ -394,29 +386,25 @@ describe('manager cache race guards', () => {
         photos: [],
         documents: []
       };
-      invokeApi.mockReturnValueOnce(result.promise);
+      requestTranslation.mockReturnValueOnce(result.promise);
 
       const promise = manager.translateRichMessage({peerId, mid, lang: 'es'});
       await runNextTranslationBatch();
 
-      expect(invokeApi).toHaveBeenCalledWith('messages.translateRichMessage', {
-        peer: {_: 'inputPeerEmpty'},
-        id: [mid],
-        to_lang: 'es'
-      });
+      expect(requestTranslation).toHaveBeenCalledWith('es', peerId, [mid]);
 
-      result.resolve(richTranslationResult(translatedRichMessage));
+      result.resolve([translatedRichMessage]);
       await expect(promise).resolves.toEqual(translatedRichMessage);
       expect(manager.translateRichMessage({peerId, mid, lang: 'es', onlyCache: true})).toBe(translatedRichMessage);
       expect(manager.translateRichMessage({peerId, mid, lang: 'es'})).toBe(translatedRichMessage);
-      expect(invokeApi).toHaveBeenCalledOnce();
+      expect(requestTranslation).toHaveBeenCalledOnce();
     });
 
     test('concurrent rich-media reference refreshes share one replacement translation request', async() => {
-      const {manager, invokeApi, deleteContext} = makeTranslationsHarness();
-      const initialResult = deferred<MessagesTranslatedRichMessage>();
-      const refreshResult = deferred<MessagesTranslatedRichMessage>();
-      invokeApi.mockReturnValueOnce(initialResult.promise).mockReturnValueOnce(refreshResult.promise);
+      const {manager, requestTranslation, deleteContext} = makeTranslationsHarness();
+      const initialResult = deferred<RichMessage[]>();
+      const refreshResult = deferred<RichMessage[]>();
+      requestTranslation.mockReturnValueOnce(initialResult.promise).mockReturnValueOnce(refreshResult.promise);
       const initialRichMessage = makeRichMessage('initial');
       const removedReference = [3, 2, 1];
       initialRichMessage.photos = [{
@@ -428,16 +416,16 @@ describe('manager cache race guards', () => {
 
       const initial = manager.translateRichMessage({peerId, mid, lang: 'es'});
       await runNextTranslationBatch();
-      initialResult.resolve(richTranslationResult(initialRichMessage));
+      initialResult.resolve([initialRichMessage]);
       await initial;
 
       const firstRefresh = manager.refreshRichMessageTranslation(peerId, mid, 'es');
       const secondRefresh = manager.refreshRichMessageTranslation(peerId, mid, 'es');
       expect(secondRefresh).toBe(firstRefresh);
       await runNextTranslationBatch();
-      expect(invokeApi).toHaveBeenCalledTimes(2);
+      expect(requestTranslation).toHaveBeenCalledTimes(2);
 
-      refreshResult.resolve(richTranslationResult(makeRichMessage('refreshed')));
+      refreshResult.resolve([makeRichMessage('refreshed')]);
       await expect(firstRefresh).resolves.toEqual(makeRichMessage('refreshed'));
       expect(deleteContext).toHaveBeenCalledWith(removedReference, {
         type: 'messageRichTranslation',
@@ -448,8 +436,8 @@ describe('manager cache race guards', () => {
     });
 
     test('translated rich media is normalized with its message context and nested channels are saved', async() => {
-      const {manager, invokeApi, savePhoto, saveDoc, saveApiChat} = makeTranslationsHarness();
-      const result = deferred<MessagesTranslatedRichMessage>();
+      const {manager, requestTranslation, savePhoto, saveDoc, saveApiChat} = makeTranslationsHarness();
+      const result = deferred<RichMessage[]>();
       const photo = {_: 'photo', id: 'photo-1'} as any;
       const document = {_: 'document', id: 'document-1'} as any;
       const channel = {_: 'channel', id: 77, pFlags: {}, title: 'Embedded'} as any;
@@ -465,11 +453,11 @@ describe('manager cache race guards', () => {
         photos: [photo],
         documents: [document]
       };
-      invokeApi.mockReturnValueOnce(result.promise);
+      requestTranslation.mockReturnValueOnce(result.promise);
 
       const promise = manager.translateRichMessage({peerId, mid, lang: 'es'});
       await runNextTranslationBatch();
-      result.resolve(richTranslationResult(translatedRichMessage));
+      result.resolve([translatedRichMessage]);
       const translated = await promise;
       const context = {type: 'messageRichTranslation', peerId, messageId: mid, lang: 'es'};
 
@@ -481,9 +469,9 @@ describe('manager cache race guards', () => {
     });
 
     test('an obsolete rich translation is rejected before media normalization side effects', async() => {
-      const {manager, invokeApi, savePhoto, saveDoc} = makeTranslationsHarness();
-      const result = deferred<MessagesTranslatedRichMessage>();
-      invokeApi.mockReturnValueOnce(result.promise);
+      const {manager, requestTranslation, savePhoto, saveDoc} = makeTranslationsHarness();
+      const result = deferred<RichMessage[]>();
+      requestTranslation.mockReturnValueOnce(result.promise);
       const obsolete = makeRichMessage('obsolete');
       obsolete.photos = [{_: 'photo', id: 'obsolete-photo', file_reference: [1], sizes: []} as any];
       obsolete.documents = [{_: 'document', id: 'obsolete-doc', file_reference: [2], attributes: []} as any];
@@ -494,7 +482,7 @@ describe('manager cache race guards', () => {
       manager.resetMessageTranslations(peerId, mid);
       await expect(outcome).resolves.toBe('rejected');
 
-      result.resolve(richTranslationResult(obsolete));
+      result.resolve([obsolete]);
       await Promise.resolve();
 
       expect(savePhoto).not.toHaveBeenCalled();
@@ -502,33 +490,33 @@ describe('manager cache race guards', () => {
     });
 
     test('a rich translation processor exception clears the batch lock and allows retry', async() => {
-      const {manager, invokeApi, processingManager} = makeTranslationsHarness();
-      const firstResult = deferred<MessagesTranslatedRichMessage>();
-      const secondResult = deferred<MessagesTranslatedRichMessage>();
+      const {manager, requestTranslation, processingManager} = makeTranslationsHarness();
+      const firstResult = deferred<RichMessage[]>();
+      const secondResult = deferred<RichMessage[]>();
       const error = new Error('rich processing failed');
       const processRichMessage = vi.spyOn(processingManager, 'processRichMessage')
       .mockImplementationOnce(() => {
         throw error;
       })
       .mockImplementation((richMessage) => richMessage);
-      invokeApi.mockReturnValueOnce(firstResult.promise).mockReturnValueOnce(secondResult.promise);
+      requestTranslation.mockReturnValueOnce(firstResult.promise).mockReturnValueOnce(secondResult.promise);
 
       const first = manager.translateRichMessage({peerId, mid, lang: 'de'});
       await runNextTranslationBatch();
-      firstResult.resolve(richTranslationResult(makeRichMessage('broken')));
+      firstResult.resolve([makeRichMessage('broken')]);
       await expect(first).rejects.toBe(error);
 
       const second = manager.translateRichMessage({peerId, mid, lang: 'de'});
       await runNextTranslationBatch();
-      expect(invokeApi).toHaveBeenCalledTimes(2);
-      secondResult.resolve(richTranslationResult(makeRichMessage('current')));
+      expect(requestTranslation).toHaveBeenCalledTimes(2);
+      secondResult.resolve([makeRichMessage('current')]);
       await expect(second).resolves.toEqual(makeRichMessage('current'));
       expect(processRichMessage).toHaveBeenCalledTimes(2);
     });
 
     test('evicting a translated rich message releases only its typed media context and temporary caches', async() => {
-      const {manager, invokeApi, deleteContext, deleteCacheContext} = makeTranslationsHarness();
-      const result = deferred<MessagesTranslatedRichMessage>();
+      const {manager, requestTranslation, deleteContext, deleteCacheContext} = makeTranslationsHarness();
+      const result = deferred<RichMessage[]>();
       const richMessage = makeRichMessage('media');
       const photoReference = [1, 2, 3];
       richMessage.photos = [
@@ -538,11 +526,11 @@ describe('manager cache race guards', () => {
       richMessage.documents = [
         {_: 'document', id: 'temporary-doc', attributes: []} as any
       ];
-      invokeApi.mockReturnValueOnce(result.promise);
+      requestTranslation.mockReturnValueOnce(result.promise);
 
       const promise = manager.translateRichMessage({peerId, mid, lang: 'it'});
       await runNextTranslationBatch();
-      result.resolve(richTranslationResult(richMessage));
+      result.resolve([richMessage]);
       await promise;
       manager.resetMessageTranslations(peerId, mid);
 
@@ -686,12 +674,12 @@ describe('manager cache race guards', () => {
     });
 
     test('an obsolete rich translation cannot replace the post-edit request', async() => {
-      const {manager, invokeApi} = makeTranslationsHarness();
-      const firstResult = deferred<MessagesTranslatedRichMessage>();
-      const secondResult = deferred<MessagesTranslatedRichMessage>();
+      const {manager, requestTranslation} = makeTranslationsHarness();
+      const firstResult = deferred<RichMessage[]>();
+      const secondResult = deferred<RichMessage[]>();
       const obsolete = makeRichMessage('obsolete');
       const current = makeRichMessage('current');
-      invokeApi.mockReturnValueOnce(firstResult.promise).mockReturnValueOnce(secondResult.promise);
+      requestTranslation.mockReturnValueOnce(firstResult.promise).mockReturnValueOnce(secondResult.promise);
 
       const first = manager.translateRichMessage({peerId, mid, lang: 'fr'});
       const firstOutcome = promiseOutcome(first);
@@ -700,21 +688,21 @@ describe('manager cache race guards', () => {
       const second = manager.translateRichMessage({peerId, mid, lang: 'fr'});
       await expect(firstOutcome).resolves.toBe('rejected');
 
-      firstResult.resolve(richTranslationResult(obsolete));
+      firstResult.resolve([obsolete]);
       await Promise.resolve();
       expect(manager.translateRichMessage({peerId, mid, lang: 'fr', onlyCache: true})).toBe(second);
 
       await runNextTranslationBatch();
-      secondResult.resolve(richTranslationResult(current));
+      secondResult.resolve([current]);
       await expect(second).resolves.toEqual(current);
       expect(manager.translateRichMessage({peerId, mid, lang: 'fr', onlyCache: true})).toBe(current);
     });
 
     test('reset before the rich batch timer settles the old deferred and sends only its replacement', async() => {
-      const {manager, invokeApi} = makeTranslationsHarness();
-      const result = deferred<MessagesTranslatedRichMessage>();
+      const {manager, requestTranslation} = makeTranslationsHarness();
+      const result = deferred<RichMessage[]>();
       const current = makeRichMessage('corrente');
-      invokeApi.mockReturnValueOnce(result.promise);
+      requestTranslation.mockReturnValueOnce(result.promise);
 
       const first = manager.translateRichMessage({peerId, mid, lang: 'pt'});
       const firstOutcome = promiseOutcome(first);
@@ -724,22 +712,18 @@ describe('manager cache race guards', () => {
       expect(second).not.toBe(first);
       await expect(firstOutcome).resolves.toBe('rejected');
       await runNextTranslationBatch();
-      expect(invokeApi).toHaveBeenCalledOnce();
-      expect(invokeApi).toHaveBeenCalledWith('messages.translateRichMessage', {
-        peer: {_: 'inputPeerEmpty'},
-        id: [mid],
-        to_lang: 'pt'
-      });
+      expect(requestTranslation).toHaveBeenCalledOnce();
+      expect(requestTranslation).toHaveBeenCalledWith('pt', peerId, [mid]);
 
-      result.resolve(richTranslationResult(current));
+      result.resolve([current]);
       await expect(second).resolves.toEqual(current);
     });
 
     test('a rejected rich translation is evicted and can be retried', async() => {
-      const {manager, invokeApi} = makeTranslationsHarness();
-      const firstResult = deferred<MessagesTranslatedRichMessage>();
-      const secondResult = deferred<MessagesTranslatedRichMessage>();
-      invokeApi.mockReturnValueOnce(firstResult.promise).mockReturnValueOnce(secondResult.promise);
+      const {manager, requestTranslation} = makeTranslationsHarness();
+      const firstResult = deferred<RichMessage[]>();
+      const secondResult = deferred<RichMessage[]>();
+      requestTranslation.mockReturnValueOnce(firstResult.promise).mockReturnValueOnce(secondResult.promise);
 
       const first = manager.translateRichMessage({peerId, mid, lang: 'de'});
       await runNextTranslationBatch();
@@ -750,10 +734,10 @@ describe('manager cache race guards', () => {
       const second = manager.translateRichMessage({peerId, mid, lang: 'de'});
       expect(second).not.toBe(first);
       await runNextTranslationBatch();
-      expect(invokeApi).toHaveBeenCalledTimes(2);
+      expect(requestTranslation).toHaveBeenCalledTimes(2);
 
       const current = makeRichMessage('aktuell');
-      secondResult.resolve(richTranslationResult(current));
+      secondResult.resolve([current]);
       await expect(second).resolves.toEqual(current);
     });
 

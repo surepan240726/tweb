@@ -23,6 +23,7 @@ export function TranslatableMessageTsx(props: {
   observeElement?: HTMLElement,
   container?: HTMLElement,
   enabled?: boolean,
+  displayBelowOriginal?: boolean,
   summarizing?: Accessor<boolean>,
   onTranslation?: (callback: () => void) => void,
   onTextWithEntities?: (textWithEntities: TextWithEntities) => TextWithEntities,
@@ -155,6 +156,7 @@ export function TranslatableMessageTsx(props: {
     if(!r) {
       return;
     }
+    const isTranslation = r !== originalText;
 
     if(props.onTextWithEntities) {
       r = props.onTextWithEntities(r);
@@ -171,6 +173,19 @@ export function TranslatableMessageTsx(props: {
       loadPromises,
       entities: r.entities
     });
+
+    if(props.displayBelowOriginal && originalText && isTranslation && !props.summarizing?.()) {
+      const translated = document.createElement('span');
+      translated.className = 'chat-message-translation';
+      translated.dir = 'auto';
+      translated.append(wrapped);
+      wrapped = wrapRichText(originalText.text, {
+        ...(props.richTextOptions || {}),
+        loadPromises,
+        entities: originalText.entities
+      });
+      wrapped.append(translated);
+    }
 
     Promise.all(loadPromises).then(() => {
       if(!middleware()) return;
