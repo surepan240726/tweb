@@ -10718,7 +10718,6 @@ export default class ChatBubbles {
       middleware,
       observeElement: bubble,
       observer: this.observer,
-      displayBelowOriginal: true,
       onTranslation: commitTranslation,
       richTextOptions: getRichTextOptions(),
       summarizing,
@@ -10802,6 +10801,17 @@ export default class ChatBubbles {
       // * temporary id is never translated
       const sentMid = this.changedMids.get(currentMessage.mid);
       if(sentMid !== undefined) currentMessage = this.getMessageAsItIsNow(currentMessage, sentMid) as Message.message;
+      const observer = canTranslate ? this.observer : undefined;
+      const [translationVisible, setTranslationVisible] = createSignal(!observer || observer.getIntersecting?.().has(bubble));
+      if(observer && !translationVisible()) {
+        const onVisible = (entry: IntersectionObserverEntry) => {
+          if(!entry.isIntersecting) return;
+          setTranslationVisible(true);
+          observer.unobserve(bubble, onVisible);
+        };
+        observer.observe(bubble, onVisible);
+        middleware.onDestroy(() => observer.unobserve(bubble, onVisible));
+      }
       const holder: {entry?: SolidMessageBodyEntry} = {};
       const controller = createSolidMessageBody(
         element,
@@ -10813,6 +10823,7 @@ export default class ChatBubbles {
           reducedMotion: useReducedMotion(),
           translation: canTranslate ? {
             enabled: true,
+            visible: translationVisible,
             summarizing,
             createSummaryHeader,
             onCommit: commitTranslation,

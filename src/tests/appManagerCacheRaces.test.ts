@@ -232,6 +232,34 @@ describe('manager cache race guards', () => {
       expect(invokeApi).toHaveBeenCalledOnce();
     });
 
+    test('caches fast translations from the same chat while an earlier batch is still running', async() => {
+      const {manager, requestTranslation} = makeTranslationsHarness();
+      const slow = deferred<TextWithEntities[]>();
+      requestTranslation
+      .mockReturnValueOnce(slow.promise)
+      .mockResolvedValueOnce([translated('fifth')])
+      .mockResolvedValueOnce([translated('later')]);
+      const translate = (offset: number, onlyCache?: boolean) => manager.translateText({
+        peerId, mid: mid + offset, lang: 'en', onlyCache
+      });
+
+      const firstBatch = [0, 1, 2, 3].map((offset) => translate(offset));
+      const fifth = translate(4);
+      await runNextTranslationBatch();
+      await expect(fifth).resolves.toEqual(translated('fifth'));
+      expect(translate(4, true)).toEqual(translated('fifth'));
+
+      const later = translate(5);
+      await runNextTranslationBatch();
+      await expect(later).resolves.toEqual(translated('later'));
+      expect(translate(0, true)).toBe(firstBatch[0]);
+      expect(requestTranslation.mock.calls.map(([, texts]) => texts.length)).toEqual([4, 1, 1]);
+
+      const firstResults = firstBatch.map((_, index) => translated(String(index)));
+      slow.resolve(firstResults);
+      await expect(Promise.all(firstBatch)).resolves.toEqual(firstResults);
+    });
+
     test('an obsolete successful translation cannot replace the post-edit request', async() => {
       const {manager, requestTranslation} = makeTranslationsHarness();
       const firstResult = deferred<TextWithEntities[]>();

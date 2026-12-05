@@ -13,23 +13,22 @@ import {AppManager} from '@appManagers/manager';
 import getServerMessageId from '@appManagers/utils/messageId/getServerMessageId';
 import type {ReferenceContext} from '@lib/storages/references';
 
-const MAX_MESSAGES_PER_REQUEST = 20;
+const MAX_MESSAGES_PER_REQUEST = 4;
 
 export default class AppTranslationsManager extends AppManager {
   private translateTextBatch: {
     [lang: string]: {
       text: Map<string, MaybeDeferredPromise<TextWithEntities>>,
-      messages: Map<PeerId, Map<number, MaybeDeferredPromise<TextWithEntities>>>,
-      textPromise?: Promise<any>,
-      messagesPromises: Map<PeerId, Promise<any>>
+      messages: Map<PeerId, Map<number, MaybeDeferredPromise<TextWithEntities>>>
     }
   } = {};
   private translateRichMessageBatch: {
     [lang: string]: {
-      messages: Map<PeerId, Map<number, MaybeDeferredPromise<RichMessage>>>,
-      messagesPromises: Map<PeerId, Promise<any>>
+      messages: Map<PeerId, Map<number, MaybeDeferredPromise<RichMessage>>>
     }
   } = {};
+  private readonly scheduledBatches = new WeakSet<object>();
+  private readonly inFlightTranslations = new WeakSet<Promise<unknown>>();
   private triedToTranslateMessages: Map<`${PeerId}_${number}`, Set<string>> = new Map();
   private summaries: {
     [peerId: PeerId]: {
@@ -49,8 +48,6 @@ export default class AppTranslationsManager extends AppManager {
         this.clearTranslationMap(map, invalidMessageError);
       }
       batch.messages.clear();
-      batch.messagesPromises.clear();
-      batch.textPromise = undefined;
     }
 
     for(const lang in this.translateRichMessageBatch) {
@@ -64,7 +61,6 @@ export default class AppTranslationsManager extends AppManager {
         });
       }
       batch.messages.clear();
-      batch.messagesPromises.clear();
     }
 
     this.translateTextBatch = {};
@@ -89,7 +85,7 @@ export default class AppTranslationsManager extends AppManager {
       const textMessages = textBatch?.messages;
       const textMap = textMessages?.get(peerId);
       this.evictMessageTranslation(textMap, mid);
-      if(textMap && !textMap.size && !textBatch?.messagesPromises.has(peerId)) {
+      if(textMap && !textMap.size) {
         textMessages?.delete(peerId);
       }
 
@@ -97,7 +93,7 @@ export default class AppTranslationsManager extends AppManager {
       const richMessages = richBatch?.messages;
       const richMap = richMessages?.get(peerId);
       this.evictRichMessageTranslation(lang, peerId, mid);
-      if(richMap && !richMap.size && !richBatch?.messagesPromises.has(peerId)) {
+      if(richMap && !richMap.size) {
         richMessages?.delete(peerId);
       }
     }
@@ -207,69 +203,66 @@ export default class AppTranslationsManager extends AppManager {
     map: Map<T, MaybeDeferredPromise<V>>,
     request: (keys: T[]) => Promise<Array<V | undefined>>,
     processValue?: (value: V, key: T) => V,
+    noCaching?: boolean,
+    onEmpty?: () => void
+  ) {
+    if(this.scheduledBatches.has(map)) return;
+    this.scheduledBatches.add(map);
+
+    // Collect work from this turn. A later turn can submit new work even while
+    // these requests are running. The browser limits network concurrency.
+    void pause(0).then(() => {
+      this.scheduledBatches.delete(map);
+      const entries: Array<[T, CancellablePromise<V>]> = [];
+      for(const [key, value] of map) {
+        if(value instanceof Promise && !this.inFlightTranslations.has(value)) {
+          this.inFlightTranslations.add(value);
+          entries.push([key, value as CancellablePromise<V>]);
+        }
+      }
+
+      for(let index = 0; index < entries.length; index += MAX_MESSAGES_PER_REQUEST) {
+        const group = entries.slice(index, index + MAX_MESSAGES_PER_REQUEST);
+        void this.completeTranslationBatch(map, group, request, processValue, noCaching).then(() => {
+          if(!map.size) onEmpty?.();
+        });
+      }
+    });
+  }
+
+  private async completeTranslationBatch<T, V>(
+    map: Map<T, MaybeDeferredPromise<V>>,
+    entries: Array<[T, CancellablePromise<V>]>,
+    request: (keys: T[]) => Promise<Array<V | undefined>>,
+    processValue?: (value: V, key: T) => V,
     noCaching?: boolean
   ) {
-    if(!map || ![...map.values()].some((value) => value instanceof Promise)) {
+    let values: Array<V | undefined>;
+    try {
+      values = await request(entries.map(([key]) => key));
+    } catch(error) {
+      for(const [key, deferred] of entries) {
+        if(map.get(key) === deferred) map.delete(key);
+        deferred.reject(error);
+      }
       return;
     }
 
-    return pause(0).then(async() => {
-      const doingEntries = [...map.entries()]
-      .filter(([, value]) => value instanceof Promise)
-      .slice(0, MAX_MESSAGES_PER_REQUEST);
-      if(!doingEntries.length) {
-        return;
-      }
+    entries.forEach(([key, deferred], index) => {
+      // An edit/reset can replace this deferred while the request is in flight.
+      if(map.get(key) !== deferred) return;
 
-      const doingMap = new Map(doingEntries);
-      const doingKeys = doingEntries.map(([key]) => key);
-
-      let values: Array<V | undefined>;
+      const value = values[index];
       try {
-        values = await request(doingKeys);
-      } catch(error) {
-        doingKeys.forEach((key) => {
-          const deferred = doingMap.get(key) as CancellablePromise<V>;
-          if(map.get(key) === deferred) {
-            map.delete(key);
-          }
-          deferred.reject(error);
-        });
-        return;
-      }
-
-      doingKeys.forEach((key, index) => {
-        const deferred = doingMap.get(key) as CancellablePromise<V>;
-        const value = values[index];
-        if(value === undefined) {
-          if(map.get(key) === deferred) {
-            map.delete(key);
-          }
-          deferred.reject(makeError('UNKNOWN'));
-          return;
-        }
-
-        // An edit/reset can replace this deferred while the request is in flight.
-        // Check ownership before normalizing media or running any other side effect.
-        if(map.get(key) !== deferred) {
-          return;
-        }
-
-        let processedValue: V;
-        try {
-          processedValue = processValue ? processValue(value, key) : value;
-        } catch(error) {
-          if(map.get(key) === deferred) {
-            map.delete(key);
-          }
-          deferred.reject(error);
-          return;
-        }
-
+        if(value === undefined) throw makeError('UNKNOWN');
+        const processed = processValue ? processValue(value, key) : value;
         if(noCaching) map.delete(key);
-        else map.set(key, processedValue);
-        deferred.resolve(processedValue);
-      });
+        else map.set(key, processed);
+        deferred.resolve(processed);
+      } catch(error) {
+        if(map.get(key) === deferred) map.delete(key);
+        deferred.reject(error);
+      }
     });
   }
 
@@ -292,56 +285,22 @@ export default class AppTranslationsManager extends AppManager {
     });
   }
 
-  private releaseMessageBatch<T>(batch: {
-    messages: Map<PeerId, Map<number, MaybeDeferredPromise<T>>>,
-    messagesPromises: Map<PeerId, Promise<any>>
-  }, peerId: PeerId, promise?: Promise<any>) {
-    if(batch.messagesPromises.get(peerId) === promise) {
-      batch.messagesPromises.delete(peerId);
-    }
-    const currentMap = batch.messages.get(peerId);
-    if(currentMap && !currentMap.size) {
-      batch.messages.delete(peerId);
-    }
-  }
-
   private batchMessageTranslation(lang: string, peerId: PeerId) {
-    const batch = this.translateTextBatch[lang];
-    if(!batch || batch.messagesPromises.get(peerId)) {
-      return;
-    }
-
-    const map = batch.messages.get(peerId);
-    const promise = this.batchValues(map, (mids) => this.requestTextTranslations(lang, mids.map((mid) => {
+    const {messages} = this.translateTextBatch[lang];
+    const map = messages.get(peerId);
+    this.batchValues(map, (mids) => this.requestTextTranslations(lang, mids.map((mid) => {
       const message = this.appMessagesManager.getMessageByPeerOrFromLogs(peerId, mid);
       return message?._ === 'message' ? message.message : '';
-    })));
-    promise && batch.messagesPromises.set(peerId, promise);
-    const release = () => {
-      this.releaseMessageBatch(batch, peerId, promise);
-      this.batchMessageTranslation(lang, peerId);
-    };
-    promise?.then(release, release);
+    })), undefined, false, () => {
+      if(messages.get(peerId) === map) messages.delete(peerId);
+    });
   }
 
   private batchTextTranslation(lang: string) {
-    const batch = this.translateTextBatch[lang];
-    if(!batch || batch.textPromise) {
-      return;
-    }
-
-    const map = batch.text;
-    const promise = this.batchValues(map, (keys) => this.requestTextTranslations(
+    const {text} = this.translateTextBatch[lang];
+    this.batchValues(text, (keys) => this.requestTextTranslations(
       lang, keys.map((key) => (JSON.parse(key) as TextWithEntities).text)
     ), undefined, true);
-    promise && (batch.textPromise = promise);
-    const release = () => {
-      if(batch.textPromise === promise) {
-        batch.textPromise = undefined;
-      }
-      this.batchTextTranslation(lang);
-    };
-    promise?.then(release, release);
   }
 
   private async requestRichMessageTranslations(lang: string, peerId: PeerId, mids: number[]): Promise<Array<RichMessage | undefined>> {
@@ -366,24 +325,16 @@ export default class AppTranslationsManager extends AppManager {
   }
 
   private batchRichMessageTranslation(lang: string, peerId: PeerId) {
-    const batch = this.translateRichMessageBatch[lang];
-    if(!batch || batch.messagesPromises.get(peerId)) {
-      return;
-    }
-
-    const map = batch.messages.get(peerId);
-    const promise = this.batchValues(map, (mids) => this.requestRichMessageTranslations(
+    const {messages} = this.translateRichMessageBatch[lang];
+    const map = messages.get(peerId);
+    this.batchValues(map, (mids) => this.requestRichMessageTranslations(
       lang, peerId, mids
     ), (richMessage, mid) => this.appMessagesManager.processRichMessage(
       richMessage,
       this.getRichMessageTranslationReferenceContext(peerId, mid, lang)
-    ));
-    promise && batch.messagesPromises.set(peerId, promise);
-    const release = () => {
-      this.releaseMessageBatch(batch, peerId, promise);
-      this.batchRichMessageTranslation(lang, peerId);
-    };
-    promise?.then(release, release);
+    ), false, () => {
+      if(messages.get(peerId) === map) messages.delete(peerId);
+    });
   }
 
   private trackMessageTranslation(peerId: PeerId, mid: number, lang: string) {
@@ -418,7 +369,7 @@ export default class AppTranslationsManager extends AppManager {
       if(cutoff.unavailable) return cutoff.result;
     }
 
-    this.translateTextBatch[options.lang] ??= {text: new Map(), messages: new Map(), messagesPromises: new Map()};
+    this.translateTextBatch[options.lang] ??= {text: new Map(), messages: new Map()};
     const batch = this.translateTextBatch[options.lang];
 
     if(isMessage) {
@@ -490,7 +441,7 @@ export default class AppTranslationsManager extends AppManager {
       return Promise.reject(makeError('MESSAGE_ID_INVALID'));
     }
 
-    this.translateRichMessageBatch[options.lang] ??= {messages: new Map(), messagesPromises: new Map()};
+    this.translateRichMessageBatch[options.lang] ??= {messages: new Map()};
     const batch = this.translateRichMessageBatch[options.lang];
     let map = batch.messages.get(options.peerId);
     if(!map) {

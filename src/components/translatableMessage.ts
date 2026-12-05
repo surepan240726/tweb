@@ -12,8 +12,6 @@ import createMiddleware from '@helpers/solid/createMiddleware';
 import wrapTextWithEntities from '@lib/richTextProcessor/wrapTextWithEntities';
 import isLocalMessage from '@appManagers/utils/messages/isLocalMessage';
 
-const USE_OBSERVER = false;
-
 export function TranslatableMessageTsx(props: {
   peerId: PeerId,
   message?: Message.message,
@@ -23,14 +21,13 @@ export function TranslatableMessageTsx(props: {
   observeElement?: HTMLElement,
   container?: HTMLElement,
   enabled?: boolean,
-  displayBelowOriginal?: boolean,
   summarizing?: Accessor<boolean>,
   onTranslation?: (callback: () => void) => void,
   onTextWithEntities?: (textWithEntities: TextWithEntities) => TextWithEntities,
   onFragment?: (fragment: DocumentFragment) => DocumentFragment,
   onError?: (error: ApiError) => void
 }) {
-  const useObserver = USE_OBSERVER && props.observer && props.enabled === undefined;
+  const useObserver = !!(props.observer && props.observeElement && props.enabled === undefined);
   const [visible, setVisible] = createSignal(!useObserver);
   const wasVisible = createMemo<boolean>((prev) => prev || visible());
   const [textWithEntities, setTextWithEntities] = createSignal<TextWithEntities>();
@@ -102,7 +99,7 @@ export function TranslatableMessageTsx(props: {
     const summarizing = props.summarizing?.();
 
     if(
-      // if the message is invisible and it's not the first time we're opening the chat
+      // Hidden messages only consult the cache on their first render.
       (!summarizing && ((!translation.enabled() && !props.enabled) || (!wasVisible() && !_first))) ||
       // * a message on its way has no id on the server yet: its temporary one names the message before it
       (props.message && isLocalMessage(props.message))
@@ -113,7 +110,7 @@ export function TranslatableMessageTsx(props: {
 
     const r = await (summarizing ?
       summarizeText(translation.enabled() ? translation.language() : undefined) :
-      translate(translation.language(), _first && useObserver));
+      translate(translation.language(), _first && useObserver && !wasVisible()));
     if(!middleware()) {
       return;
     }
@@ -156,7 +153,6 @@ export function TranslatableMessageTsx(props: {
     if(!r) {
       return;
     }
-    const isTranslation = r !== originalText;
 
     if(props.onTextWithEntities) {
       r = props.onTextWithEntities(r);
@@ -173,19 +169,6 @@ export function TranslatableMessageTsx(props: {
       loadPromises,
       entities: r.entities
     });
-
-    if(props.displayBelowOriginal && originalText && isTranslation && !props.summarizing?.()) {
-      const translated = document.createElement('span');
-      translated.className = 'chat-message-translation';
-      translated.dir = 'auto';
-      translated.append(wrapped);
-      wrapped = wrapRichText(originalText.text, {
-        ...(props.richTextOptions || {}),
-        loadPromises,
-        entities: originalText.entities
-      });
-      wrapped.append(translated);
-    }
 
     Promise.all(loadPromises).then(() => {
       if(!middleware()) return;

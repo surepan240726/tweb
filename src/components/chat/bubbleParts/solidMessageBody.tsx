@@ -32,6 +32,7 @@ export type SolidMessageBodySnapshot = {
 
 export type SolidMessageBodyTranslationOptions = {
   enabled: boolean,
+  visible?: Accessor<boolean>,
   summarizing?: Accessor<boolean>,
   createSummaryHeader?: (message: Message.message) => HTMLElement,
   onCommit?: (commit: () => void) => void,
@@ -194,7 +195,9 @@ function SolidMessageBody(props: {
     // the phase/mid gate so streaming revisions never pay that cost.
     const canRequest = canDetect && !!source?.text;
     const language = canRequest ? translation.language() : undefined;
-    const enabled = canRequest && (summarizing || translation.enabled());
+    const enabled = canRequest && (
+      summarizing || (translation.enabled() && (props.translation?.visible?.() ?? true))
+    );
     if(!enabled) return clearTranslation();
 
     const requestKey = [
@@ -307,6 +310,11 @@ function SolidMessageBody(props: {
     const translated = activeDisplay();
     return translated?.kind === 'text' ? translated : undefined;
   });
+  const activeRichDisplay = createMemo(() => {
+    const translated = activeDisplay();
+    return translated?.kind === 'rich' ? translated : undefined;
+  });
+
   const textSnapshot = createMemo(() => {
     const snapshot = props.snapshot();
     const translated = activeTextDisplay();
@@ -314,25 +322,13 @@ function SolidMessageBody(props: {
       sourceRevision: snapshot.sourceRevision,
       source: snapshot.richMessage ? EMPTY_TEXT_WITH_ENTITIES : sourceText(),
       phase: snapshot.richMessage ? 'final' as const : snapshot.phase,
-      display: translated?.summary ? translated : undefined
-    };
-  });
-  const translationSnapshot = createMemo(() => {
-    const translated = activeDisplay();
-    if(!translated || translated.summary) return;
-
-    return {
-      sourceRevision: translated.sourceRevision,
-      source: translated.kind === 'rich' ?
-        wrapTextWithEntities(flattenRichMessageContent(translated.value)) :
-        translated.value,
-      phase: 'final' as const
+      display: translated
     };
   });
   let cachedPageRevision: number;
   let cachedRichMessage: RichMessage;
   let cachedPage: ReturnType<typeof richMessageToPage>;
-  const displayedRichMessage = () => props.snapshot().richMessage;
+  const displayedRichMessage = createMemo(() => activeRichDisplay()?.value || props.snapshot().richMessage);
   const page = createMemo(() => {
     const snapshot = props.snapshot();
     const richMessage = displayedRichMessage();
@@ -352,7 +348,7 @@ function SolidMessageBody(props: {
     onReveal: props.onReveal,
     onFinalized: props.onTextFinalized
   });
-  const showingSummary = () => !!page() && !!activeTextDisplay()?.summary;
+  const showingTranslatedText = () => !!page() && !!activeTextDisplay();
   const summaryHeader = createMemo(() => {
     const translated = activeTextDisplay();
     if(!translated?.summary) return;
@@ -364,7 +360,7 @@ function SolidMessageBody(props: {
       <Show when={summaryHeader()}>{(header) => <div class={styles.SummaryHeader}>{header()}</div>}</Show>
       <span
         classList={{'text-loading': loading()}}
-        style={{display: page() && !showingSummary() ? 'none' : undefined}}
+        style={{display: page() && !showingTranslatedText() ? 'none' : undefined}}
       >
         <SolidMessageTextBody
           snapshot={textSnapshot}
@@ -380,7 +376,7 @@ function SolidMessageBody(props: {
           }}
         />
       </span>
-      <Show when={!showingSummary() && page()}>{(currentPage) => (
+      <Show when={!showingTranslatedText() && page()}>{(currentPage) => (
         <div style={{display: 'contents'}}>
           <RichMessageBubble
             message={() => props.snapshot().message}
@@ -397,17 +393,6 @@ function SolidMessageBody(props: {
             scrollToElement={props.scrollToElement}
           />
         </div>
-      )}</Show>
-      <Show when={translationSnapshot()}>{(snapshot) => (
-        <span class="chat-message-translation" dir="auto">
-          <SolidMessageTextBody
-            snapshot={snapshot}
-            richTextOptions={props.richTextOptions}
-            reducedMotion={props.reducedMotion}
-            inline
-            onLayout={props.onLayout}
-          />
-        </span>
       )}</Show>
     </>
   );

@@ -373,10 +373,9 @@ describe('createSolidMessageBody', () => {
     await Promise.resolve();
 
     expect(controller.getSnapshot().phase).toBe('final');
-    expect(host.querySelector('.chat-message-translation')?.textContent).toBe('перевод');
-    expect(stableRichRoot.textContent).toBe('final rich source');
+    expect(host.textContent).toContain('перевод');
     expect(richRoot(host)).toBe(stableRichRoot);
-    expect(stableRichRoot.dataset.richBlock).toBe('pageBlockParagraph');
+    expect(stableRichRoot.dataset.richBlock).toBe('pageBlockHeader');
     expect(stableRichRoot.isConnected).toBe(true);
   });
 
@@ -461,15 +460,14 @@ describe('createSolidMessageBody', () => {
       );
       await vi.waitFor(() => expect(commits).toHaveLength(1));
       flush();
-      const displayed = isSummary ? 'translated content' : 'original contenttranslated content';
-      expect(host.textContent).toBe(displayed);
+      expect(host.textContent).toBe('translated content');
 
       if(isSummary) setSummarizing(false);
       else setTranslationEnabled(false);
       await Promise.resolve();
 
       // The chat must still measure the translated layout when it saves its anchor.
-      expect(host.textContent).toBe(displayed);
+      expect(host.textContent).toBe('translated content');
       expect(commits).toHaveLength(1);
       flush();
       // Solid must finish the DOM change inside the batch, before scroll restoration.
@@ -493,8 +491,7 @@ describe('createSolidMessageBody', () => {
     );
     await vi.waitFor(() => expect(commits).toHaveLength(1));
     batch(commits.shift());
-    const displayed = 'original contenttranslated content';
-    expect(host.textContent).toBe(displayed);
+    expect(host.textContent).toBe('translated content');
 
     setTranslationEnabled(false);
     expect(commits).toHaveLength(1);
@@ -502,10 +499,10 @@ describe('createSolidMessageBody', () => {
     setTranslationEnabled(true);
     await vi.waitFor(() => expect(commits).toHaveLength(2));
     batch(() => commits.splice(0).forEach((commit) => commit()));
-    expect(host.textContent).toBe(displayed);
+    expect(host.textContent).toBe('translated content');
 
     batch(staleCommit);
-    expect(host.textContent).toBe(displayed);
+    expect(host.textContent).toBe('translated content');
   });
 
   test('detects a cold peer before translation becomes enabled without duplicating detection', async() => {
@@ -542,6 +539,30 @@ describe('createSolidMessageBody', () => {
     await vi.waitFor(() => expect(translationMocks.translateRichMessage).toHaveBeenCalledOnce());
     await vi.waitFor(() => expect(host.textContent).toContain('detected translation'));
     expect(translationMocks.processMessageForTranslation).toHaveBeenCalledOnce();
+  });
+
+  test('starts translation when the bubble becomes visible and restores the original on toggle', async() => {
+    const [visible, setVisible] = createSignal(false);
+    translationMocks.translateText.mockResolvedValue({
+      cached: false,
+      result: Promise.resolve({_: 'textWithEntities', text: 'translation only', entities: []})
+    });
+    translationMocks.processMessageForTranslation.mockResolvedValue(undefined);
+
+    host = document.createElement('div');
+    document.body.append(host);
+    controller = createSolidMessageBody(
+      host,
+      makeSolidMessageBodySnapshot(message({text: 'source only'}), 1),
+      {reducedMotion: () => true, translation: {enabled: true, visible}}
+    );
+    await vi.waitFor(() => expect(host.textContent).toBe('source only'));
+    expect(translationMocks.translateText).not.toHaveBeenCalled();
+
+    setVisible(true);
+    await vi.waitFor(() => expect(host.textContent).toBe('translation only'));
+    setTranslationEnabled(false);
+    await vi.waitFor(() => expect(host.textContent).toBe('source only'));
   });
 
   test('does not detect language or request translation for a temporary message id', async() => {
@@ -633,8 +654,7 @@ describe('createSolidMessageBody', () => {
     expect(host.textContent).toContain('edited source');
 
     resolveSecond(richHeadingMessage('current translation'));
-    await vi.waitFor(() => expect(host.querySelector('.chat-message-translation')?.textContent).toBe('current translation'));
-    expect(richRoot(host).textContent).toBe('edited source');
-    expect(richRoot(host).dataset.richBlock).toBe('pageBlockParagraph');
+    await vi.waitFor(() => expect(host.textContent).toContain('current translation'));
+    expect(richRoot(host).dataset.richBlock).toBe('pageBlockHeader');
   });
 });
